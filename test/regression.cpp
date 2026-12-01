@@ -411,10 +411,25 @@ void test_dx() {
     script(L, "derived=nil; base=nil; o=nil; collectgarbage('collect'); collectgarbage('collect')");
 }
 
+void step(const char *name) {
+    std::fprintf(stderr, "[regression] %s\n", name);
+    std::fflush(stderr);
+}
 int main() {
     try {
-        test_states(false); test_states(true); test_ownership(); test_errors(); test_containers_overloads(); test_dx();
-        std::puts("All lifetime/error/container regressions passed"); return 0;
-    } catch (const std::exception &e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }
+        step("states"); test_states(false); test_states(true);
+        step("ownership"); test_ownership();
+        step("errors"); test_errors();
+        step("containers"); test_containers_overloads();
+        step("dx"); test_dx();
+        step("done");
+        std::puts("All lifetime/error/container regressions passed");
+        std::fflush(stdout); std::fflush(stderr);
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr,"%s\n",e.what()); std::fflush(stderr); return 1;
+    } catch (...) {
+        std::fprintf(stderr,"unknown exception in regressions\n"); std::fflush(stderr); return 1;
+    }
 }
 

@@ -38,6 +38,9 @@ change and still need explicit approval.
 - Conversion-error context is stored in the Lua registry rather than `thread_local`, so LuaJIT
   (shared library) still reports native `std::exception` messages through `call_lua_*` instead of
   "unknown C++ exception".
+- Callbacks no longer `lua_call` from inside the C++ exception boundary; Lua errors are caught
+  with `lua_pcall` and rethrown as C++ so MSVC does not abort with `0xC0000409` when `luaL_error`
+  would otherwise longjmp through a `try` block.
 
 ### CI follow-up
 - Permit LuaJIT's foreign unwinder through callback boundaries while still translating typed

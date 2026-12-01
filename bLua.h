@@ -728,32 +728,49 @@ namespace bLua {
             push_ptr(L, obj.get(), ownership::owning); obj.release(); return 1;
         }
         // parents table layout: { base_mt, base_getters, base_setters, ... } most-derived first.
-        inline int class_index(lua_State *L) {
-            auto lookup = [&](int table, bool call_getter) -> bool {
-                lua_pushvalue(L, 2);
-                lua_rawget(L, table);
-                if (call_getter) {
-                    if (!lua_isfunction(L, -1)) { lua_pop(L, 1); return false; }
-                    lua_pushvalue(L, 1);
-                    lua_call(L, 1, 1);
-                    return true;
-                }
-                if (!lua_isnil(L, -1)) return true;
+        // Lua is built as C, so luaL_error longjmps. Never lua_call from inside a
+        // boundary try-block: catch the error with lua_pcall and rethrow as C++ so
+        // the boundary can convert it after unwinding (MSVC 0xC0000409 otherwise).
+        inline void raise_lua_error(lua_State *L) {
+            if (lua_type(L, -1) == LUA_TSTRING) {
+                std::string msg = lua_tostring(L, -1) ? lua_tostring(L, -1) : "Lua error";
                 lua_pop(L, 1);
-                return false;
-            };
-            if (lookup(lua_upvalueindex(1), false)) return 1;
-            if (lookup(lua_upvalueindex(2), true)) return 1;
+                fail(L, msg);
+            }
+            lua_pop(L, 1);
+            fail(L, "Lua error (non-string error object)");
+        }
+        inline void pcall_checked(lua_State *L, int nargs, int nresults) {
+            if (lua_pcall(L, nargs, nresults, 0) != LUA_OK) raise_lua_error(L);
+        }
+        inline bool index_method(lua_State *L, int table) {
+            lua_pushvalue(L, 2);
+            lua_rawget(L, table);
+            if (!lua_isnil(L, -1)) return true;
+            lua_pop(L, 1);
+            return false;
+        }
+        inline bool index_getter(lua_State *L, int table) {
+            lua_pushvalue(L, 2);
+            lua_rawget(L, table);
+            if (!lua_isfunction(L, -1)) { lua_pop(L, 1); return false; }
+            lua_pushvalue(L, 1);
+            pcall_checked(L, 1, 1);
+            return true;
+        }
+        inline int class_index(lua_State *L) {
+            if (index_method(L, lua_upvalueindex(1))) return 1;
+            if (index_getter(L, lua_upvalueindex(2))) return 1;
             rawgetp(L, lua_upvalueindex(1), &parents_key);
             if (lua_istable(L, -1)) {
                 const size_t n = rawlen(L, -1);
                 for (size_t i = 1; i + 2 <= n; i += 3) {
                     rawgeti_idx(L, -1, static_cast<lua_Integer>(i));
-                    const bool have = lookup(lua_gettop(L), false);
+                    const bool have = index_method(L, lua_gettop(L));
                     lua_remove(L, have ? -2 : -1);
                     if (have) { lua_remove(L, -2); return 1; }
                     rawgeti_idx(L, -1, static_cast<lua_Integer>(i + 1));
-                    const bool got = lookup(lua_gettop(L), true);
+                    const bool got = index_getter(L, lua_gettop(L));
                     lua_remove(L, got ? -2 : -1);
                     if (got) { lua_remove(L, -2); return 1; }
                 }
@@ -762,23 +779,23 @@ namespace bLua {
             lua_pushnil(L);
             return 1;
         }
+        inline bool newindex_setter(lua_State *L, int table) {
+            lua_pushvalue(L, 2);
+            lua_rawget(L, table);
+            if (!lua_isfunction(L, -1)) { lua_pop(L, 1); return false; }
+            lua_pushvalue(L, 1);
+            lua_pushvalue(L, 3);
+            pcall_checked(L, 2, 0);
+            return true;
+        }
         inline int class_newindex(lua_State *L) {
-            auto lookup = [&](int table) -> bool {
-                lua_pushvalue(L, 2);
-                lua_rawget(L, table);
-                if (!lua_isfunction(L, -1)) { lua_pop(L, 1); return false; }
-                lua_pushvalue(L, 1);
-                lua_pushvalue(L, 3);
-                lua_call(L, 2, 0);
-                return true;
-            };
-            if (lookup(lua_upvalueindex(1))) return 0;
+            if (newindex_setter(L, lua_upvalueindex(1))) return 0;
             rawgetp(L, lua_upvalueindex(2), &parents_key);
             if (lua_istable(L, -1)) {
                 const size_t n = rawlen(L, -1);
                 for (size_t i = 3; i <= n; i += 3) {
                     rawgeti_idx(L, -1, static_cast<lua_Integer>(i));
-                    const bool got = lookup(lua_gettop(L));
+                    const bool got = newindex_setter(L, lua_gettop(L));
                     lua_pop(L, 1);
                     if (got) { lua_pop(L, 1); return 0; }
                 }
@@ -800,7 +817,7 @@ namespace bLua {
             const int n = lua_gettop(L);
             lua_rawgeti(L, lua_upvalueindex(1), n);
             if (!lua_isfunction(L, -1)) fail(L, std::string("no overload matches argument count ") + std::to_string(n));
-            lua_insert(L, 1); lua_call(L, n, LUA_MULTRET); return lua_gettop(L);
+            lua_insert(L, 1); pcall_checked(L, n, LUA_MULTRET); return lua_gettop(L);
         }
         inline void push_traceback(lua_State *L) {
             globals(L); rawfield(L, -1, "debug"); lua_remove(L, -2);
@@ -854,7 +871,7 @@ namespace bLua {
             // Only trivial locals cross Lua's error longjmp. Argument / result validation
             // uses C++ exceptions, not luaL_check*; user function errors stay in lua_pcall.
             if (lua_pcall(L, static_cast<int>(std::tuple_size_v<Args>), static_cast<int>(std::tuple_size_v<Rets>), handler))
-                return lua_error(L);
+                raise_lua_error(L);
             auto values = read_results<Rets>(L, std::make_index_sequence<std::tuple_size_v<Rets>>{});
             ctx.rets = std::move(values);
             return 0;
