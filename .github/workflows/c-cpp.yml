@@ -50,27 +50,33 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
-    - name: Install LuaJIT
+    - name: Checkout pinned LuaJIT 2.1 sources
+      uses: actions/checkout@v4
+      with:
+        repository: LuaJIT/LuaJIT
+        ref: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
+        path: .ci-deps/luajit-src
+        persist-credentials: false
+
+    - name: Build shared LuaJIT
       run: |
-        for attempt in 1 2 3 4 5; do
-          sudo apt-get update && sudo apt-get install -y libluajit-5.1-dev pkg-config && break
-          if [ "$attempt" = 5 ]; then exit 1; fi
-          sleep $((attempt * 15))
-        done
+        make -C .ci-deps/luajit-src -j"$(nproc)"
+        make -C .ci-deps/luajit-src install PREFIX="$PWD/.ci-deps/luajit"
 
     - name: Configure CMake
       run: |
-        LUA_INC=$(pkg-config --cflags-only-I luajit | awk '{print substr($1,3)}')
-        LUA_LIBDIR=$(pkg-config --variable=libdir luajit)
         cmake -B build -DCMAKE_BUILD_TYPE=Release -DBLUA_BUILD_TESTS=ON \
-          -DLUA_INCLUDE_DIR="${LUA_INC}" \
-          -DLUA_LIBRARY="${LUA_LIBDIR}/libluajit-5.1.so"
+          -DLUA_INCLUDE_DIR="$PWD/.ci-deps/luajit/include/luajit-2.1" \
+          -DLUA_LIBRARY="$PWD/.ci-deps/luajit/lib/libluajit-5.1.so" \
+          -DCMAKE_BUILD_RPATH="$PWD/.ci-deps/luajit/lib"
 
     - name: Build
       run: |
         cmake --build build --config Release
 
     - name: Run Tests
+      env:
+        LD_LIBRARY_PATH: ${{ github.workspace }}/.ci-deps/luajit/lib
       run: |
         ctest --test-dir build --output-on-failure -C Release
 

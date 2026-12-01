@@ -49,3 +49,6 @@ Testing/
 
 # Local Lua trees used for box builds, not part of the project
 deps-lua/
+
+# CI-only source builds, not part of the project
+.ci-deps/

@@ -47,6 +47,9 @@ change and still need explicit approval.
 ### CI follow-up
 - Permit LuaJIT's foreign unwinder through callback boundaries while still translating typed
   native C++ exceptions, including non-`std::exception` throws; do not mark the boundary noexcept.
+- Linux LuaJIT CI builds a pinned LuaJIT 2.1 shared library from source instead of
+  `apt-get install libluajit-5.1-dev`, after Ubuntu universe mirrors returned 503s.
+  Official Lua 5.x jobs retry `apt-get` on the same class of transient fetch errors.
 - Windows CI builds pinned official Lua 5.4.7 sources (lua/lua commit used by `test/lua-runtime`)
   with MSVC, not a vcpkg Lua port or an unbounded lua.org download; all regression/relocation
   tests remain enabled.
