@@ -46,3 +46,6 @@ Testing/
 *.swo
 *~
 .DS_Store
+
+# Local Lua trees used for box builds, not part of the project
+deps-lua/

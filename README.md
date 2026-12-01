@@ -21,7 +21,9 @@ A header-only C++ and Lua glue/bridge library (`b` stands for bridge). Built on 
 * **Non-intrusive**: No need to inherit from any base class or decorate classes with intrusive macros.
 * **Configurable ownership**: Owning / non-owning / custom deleter so Lua `__gc` does not free C++-owned pointers.
 * **Stable type names**: User-provided metatable names (demangled `typeid` fallback on GCC/Clang).
-* **API DX**: Constructors, properties, enums, and arity-based free-function overloads.
+* **API DX**: `__call` constructors, field properties, enums, arity-based free-function and class-method overloads, and C++ `std::tuple` / `std::pair` multi-return.
+* **Value objects and smart pointers**: Copy-in class values, `const T*` borrows, move-only `std::unique_ptr`, and `std::shared_ptr` sharing.
+* **Inheritance**: `reg_base<Derived, Base>` so a derived pointer can be used where a base is expected.
 * **Modern CMake**: First-class support for `find_package(bLua)`, `FetchContent`, and CTest unit testing.
 
 ## Lua version matrix
@@ -30,8 +32,8 @@ A header-only C++ and Lua glue/bridge library (`b` stands for bridge). Built on 
 |---------|--------|-------|
 | Lua 5.4 | Supported (CI) | Primary target |
 | Lua 5.3 | Supported (CI) | |
-| Lua 5.2 | Supported (CI configuration) | Version-neutral getter wrappers |
-| Lua 5.1 / LuaJIT | Supported (CI configuration) | Private compatibility helpers; no Lua API macro overrides |
+| Lua 5.2 | Supported (CI) | Version-neutral getter wrappers |
+| Lua 5.1 / LuaJIT | Supported (CI) | Private compatibility helpers; no Lua API macro overrides |
 
 ## Usage
 
@@ -60,18 +62,25 @@ bLua::reg_class_func(L, "set_string", &A::set_string);
 // bLua::reg_class_with_deleter<A>(L, my_free_A, "A");
 
 // Constructor / property / enum / overload
-bLua::reg_constructor<A, int>(L, "A_new");
-bLua::reg_property(L, "a", &A::m_a);           // get_a / set_a
+bLua::reg_constructor<A, int>(L, "A_new");      // also enables A(1) via __call
+bLua::reg_property(L, "a", &A::m_a);           // a.a field plus get_a / set_a
 bLua::reg_enum<Color>(L, "Color", {{"Red", Color::Red}, {"Green", Color::Green}});
 bLua::reg_global_overload(L, "add", add1, add2); // dispatch by argument count
+// bLua::reg_class_overload(L, "add", static_cast<int(A::*)() const>(&A::add),
+//                                  static_cast<int(A::*)(int) const>(&A::add));
+// bLua::reg_base<Derived, Base>(L);            // after both classes are registered
+// bLua::push(L, std::make_unique<A>(1));       // move ownership into Lua
+// bLua::push(L, std::make_shared<A>(1));       // share ownership with Lua
 ```
 
 Then invoke them in Lua:
 
 ```lua
-local a = newA()
+local a = newA()          -- or A() / A(1) after reg_constructor
 a:set_int(123)
 print("a:get_int() ", a:get_int())
+a.a = 10                   -- field property
+print("a.a", a.a)
 a:set_string("abc")
 print("a:get_string() ", a:get_string())
 ```
@@ -94,7 +103,9 @@ const char* name = bLua::get_type_name<B>(L);    // borrowed until state closes 
 * Within one state, the same address and type reuse one live userdata. An explicit
   `push(L, ptr, ownership)` with conflicting ownership is rejected, never silently adopted.
   Implicit pushes/returned pointers reuse an existing wrapper's policy; class defaults apply
-  only to new wrappers. Different types at the same address are rejected (no inheritance casts).
+  only to new wrappers. Unrelated types at the same address are rejected. After `reg_base<Derived, Base>`,
+  a derived pointer may be used where a base is expected, and base methods/properties are visible
+  on derived objects; implicit downcasts are not performed.
 * Constructors always return Lua-owned objects, even for a non-owning class default.
   Custom deleters must match the allocation and must not throw; each wrapper calls its captured
   deleter at most once. Repeated `__gc` is harmless; methods/properties reject finalized objects.
@@ -109,7 +120,9 @@ const char* name = bLua::get_type_name<B>(L);    // borrowed until state closes 
 ### Errors and type conversion
 
 `call_lua_global_func` / `call_lua_table_func` return an error string for Lua execution,
-missing functions/tables, native exceptions, and result/argument conversion failures. The
+missing functions/tables, native exceptions, and result/argument conversion failures.
+Lookup failures include the function or table path (`no function 'foo'`, `no table 'bar' in path '...'`).
+Conversion failures include a position prefix (`argument 2:`, `return 1:`, `element 3:`). The
 caller's Lua stack is restored. Result values are converted before updating outputs, so a
 conversion failure does not partially overwrite them. Debug/traceback is optional; arbitrary
 Lua error objects get a safe fallback message. Function/path lookup uses raw table keys,
@@ -130,11 +143,41 @@ longjmp over C++ temporaries during allocations; treat it as fatal rather than r
 
 ### Overload / property scope
 
-`reg_global_overload` dispatches by argument count only and rejects duplicate arities before
-replacing the global function. Same-arity, type-based overload resolution is not implemented;
-use distinct Lua names or an explicit `static_cast` when selecting a C++ overloaded function.
-`reg_property` creates `get_name`/`set_name` methods, not Lua field accessors. Const data members
-are getter-only; const getter functions can be paired with a setter.
+`reg_global_overload` and `reg_class_overload` dispatch by argument count only (class methods
+include `self`) and reject duplicate arities before replacing the binding. Same-arity, type-based
+overload resolution is not implemented; use distinct Lua names or an explicit `static_cast` when
+selecting a C++ overloaded function.
+`reg_property` still creates `get_name`/`set_name` methods and also installs Lua field accessors
+through `__index` / `__newindex`. Const data members are getter-only; const getter functions can
+be paired with a setter. `reg_constructor` still registers an optional named global and also
+makes the registered type name a callable class table (`A(1)`). Additional named constructors
+with the same arity reuse the existing `__call` slot.
+
+Registered C++ functions may return `std::tuple` or `std::pair` to produce multiple Lua results.
+
+### Inheritance, values, and smart pointers
+
+Call `reg_base<Derived, Base>(L)` after both classes are registered and **before** objects are
+pushed, so identity-cache aliases can be recorded. `Derived*` (and Derived userdata) may be passed
+where `Base*` is expected. There is no implicit downcast: a standalone `Base*` is rejected as
+`Derived*`. `reg_base` requires a unique, unambiguously `static_cast`-able public base; virtual
+bases and ambiguous multiple inheritance are not supported. Unrelated types at the same address
+are still rejected. Multiple distinct subobject addresses can be aliased when `static_cast`
+adjusts the pointer.
+
+Copy-constructible registered classes can be pushed and read by value: the push copies into a new
+Lua-owned object; the get copies out of the userdata. `const T*` is always a non-owning borrow
+and cannot be Lua-owned. `std::unique_ptr<T>` must be moved into Lua (`push(L, std::move(p))` or
+returned from a registered function); Lua then owns the object. It cannot be recovered as a
+`unique_ptr` (that would steal from Lua). `std::shared_ptr<T>` copies the control block into the
+wrapper; `lua_to_native` / parameters recover a `shared_ptr<T>` only from an exact-type
+shared-backed userdata, not from a raw/unique wrapper or a derived `shared_ptr`. Do not mix a
+unique or raw-owning wrapper with a `shared_ptr` at the same address. As with other owning
+wrappers, do not give multiple Lua states owning references to the same allocation.
+
+Sequence containers use `lua_Integer` indices (`lua_rawgeti` / `lua_rawseti` on Lua 5.3+; a
+`lua_pushinteger` + `lua_rawget` / `lua_rawset` fallback on 5.1/5.2 when the index does not fit
+`int`). `lua_createtable` hints are clamped to `int` because that is what the Lua API accepts.
 
 ### 2. Containers
 ```cpp
