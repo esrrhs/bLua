@@ -741,7 +741,8 @@ namespace bLua {
             fail(L, "Lua error (non-string error object)");
         }
         inline void pcall_checked(lua_State *L, int nargs, int nresults) {
-            if (lua_pcall(L, nargs, nresults, 0) != LUA_OK) raise_lua_error(L);
+            // Lua 5.1 has no LUA_OK; success is 0 on every supported version.
+            if (lua_pcall(L, nargs, nresults, 0)) raise_lua_error(L);
         }
         inline bool index_method(lua_State *L, int table) {
             lua_pushvalue(L, 2);

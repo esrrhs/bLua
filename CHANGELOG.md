@@ -41,6 +41,8 @@ change and still need explicit approval.
 - Callbacks no longer `lua_call` from inside the C++ exception boundary; Lua errors are caught
   with `lua_pcall` and rethrown as C++ so MSVC does not abort with `0xC0000409` when `luaL_error`
   would otherwise longjmp through a `try` block.
+- `pcall_checked` no longer compares against `LUA_OK`, which is absent in Lua 5.1; it treats a
+  non-zero `lua_pcall` result as failure, matching the other protected-call sites.
 
 ### CI follow-up
 - Permit LuaJIT's foreign unwinder through callback boundaries while still translating typed
