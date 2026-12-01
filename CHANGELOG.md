@@ -34,6 +34,11 @@ change and still need explicit approval.
 - README / README_CN: Lua 5.1, 5.2, and LuaJIT are listed as Supported (CI), matching already-green
   remote jobs; document the new APIs and lifetime rules.
 
+### Fixed
+- Conversion-error context is stored in the Lua registry rather than `thread_local`, so LuaJIT
+  (shared library) still reports native `std::exception` messages through `call_lua_*` instead of
+  "unknown C++ exception".
+
 ### CI follow-up
 - Permit LuaJIT's foreign unwinder through callback boundaries while still translating typed
   native C++ exceptions, including non-`std::exception` throws; do not mark the boundary noexcept.
