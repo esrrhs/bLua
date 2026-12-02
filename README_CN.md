@@ -21,7 +21,9 @@ C++ 与 Lua 的胶水层（Header-only），`b` 代表 bridge。基于现代 C++
 * **无侵入**：C++ 类无需继承任何基类或添加宏。
 * **可配置所有权**：owning / non-owning / 自定义 deleter，避免非 Lua 拥有的指针被 `__gc` 误删。
 * **稳定类型名**：可为类指定 metatable 名（GCC/Clang 上回退到 demangle 后的 typeid）。
-* **API 体验**：构造函数、属性、枚举、按参数个数分发的重载注册。
+* **API 体验**：`__call` 构造、字段属性、枚举、按参数个数分发的全局/类方法重载，以及 C++ `std::tuple` / `std::pair` 多返回值。
+* **值对象与智能指针**：按值拷贝入库、`const T*` 借用、`std::unique_ptr` 移动移交、`std::shared_ptr` 共享所有权。
+* **继承**：`reg_base<Derived, Base>`，派生类指针可用于期望基类的地方。
 * **现代 CMake**：支持 `find_package(bLua)`、`FetchContent` 以及 CTest 单元测试。
 
 ## Lua 版本兼容矩阵
@@ -30,8 +32,8 @@ C++ 与 Lua 的胶水层（Header-only），`b` 代表 bridge。基于现代 C++
 |--------|------|------|
 | Lua 5.4 | 支持（CI） | 主目标 |
 | Lua 5.3 | 支持（CI） | |
-| Lua 5.2 | 支持（已配置 CI） | 使用版本无关的 getter 包装 |
-| Lua 5.1 / LuaJIT | 支持（已配置 CI） | 私有兼容辅助，不覆盖 Lua API 宏 |
+| Lua 5.2 | 支持（CI） | 使用版本无关的 getter 包装 |
+| Lua 5.1 / LuaJIT | 支持（CI） | 私有兼容辅助，不覆盖 Lua API 宏 |
 
 ## 用法
 ### 1. Lua 调用 C++
@@ -58,17 +60,24 @@ bLua::reg_class_func(L, "set_string", &A::set_string);
 // bLua::reg_class_with_deleter<A>(L, my_free_A, "A");
 
 // 构造函数 / 属性 / 枚举 / 重载
-bLua::reg_constructor<A, int>(L, "A_new");
-bLua::reg_property(L, "a", &A::m_a);           // get_a / set_a
+bLua::reg_constructor<A, int>(L, "A_new");      // 同时启用 A(1)（__call）
+bLua::reg_property(L, "a", &A::m_a);           // a.a 字段以及 get_a / set_a
 bLua::reg_enum<Color>(L, "Color", {{"Red", Color::Red}, {"Green", Color::Green}});
 bLua::reg_global_overload(L, "add", add1, add2); // 按参数个数分发
+// bLua::reg_class_overload(L, "add", static_cast<int(A::*)() const>(&A::add),
+//                                  static_cast<int(A::*)(int) const>(&A::add));
+// bLua::reg_base<Derived, Base>(L);            // 两个类都注册之后
+// bLua::push(L, std::make_unique<A>(1));       // 把所有权移交给 Lua
+// bLua::push(L, std::make_shared<A>(1));       // 与 Lua 共享所有权
 ```
 
 然后在 Lua 中使用即可：
 ```lua
-local a = newA()
+local a = newA()          -- 注册构造函数后也可用 A() / A(1)
 a:set_int(123)
 print("a:get_int() ", a:get_int())
+a.a = 10                   -- 字段属性
+print("a.a", a.a)
 a:set_string("abc")
 print("a:get_string() ", a:get_string())
 ```
@@ -90,7 +99,8 @@ const char* name = bLua::get_type_name<B>(L); // 借用到状态关闭/名字变
   `std::runtime_error`。跨编译器稳定的名字请显式指定，demangle 仅作回退。
 * 同一状态中，同地址同类型复用活跃 userdata；显式 `push(L,ptr,ownership)`
   与已有策略冲突会报错，不会偷偷接管。隐式推送/函数返回指针复用已有策略，
-  类默认策略仅用于新包装。同地址不同类型拒绝绑定（不提供继承转换）。
+  类默认策略仅用于新包装。同地址的无关类型仍会拒绝。注册 `reg_base<Derived, Base>` 后，
+  派生类指针可用于期望基类的场合，基类方法/属性在派生对象上可见；不会做隐式向下转换。
 * 构造函数始终产生 Lua-owned 对象，即使类默认为 non-owning。
   自定义 deleter 必须匹配分配方式且不得抛异常；每个包装最多调用一次。
   重复 `__gc` 安全；已失效对象的方法/属性访问会报错。
@@ -104,6 +114,8 @@ const char* name = bLua::get_type_name<B>(L); // 借用到状态关闭/名字变
 
 `call_lua_global_func` / `call_lua_table_func` 将 Lua 错误、函数/路径缺失、
 原生异常、参数/返回值转换失败转换为错误字符串，并恢复调用前的 Lua 栈。
+查找失败会带上函数或路径名（`no function 'foo'`、`no table 'bar' in path '...'`）；
+转换失败会带位置前缀（`argument 2:`、`return 1:`、`element 3:`）。
 全部返回值转换成功才写入输出，转换失败不会部分修改结果；用户自定义 C++
 输出类型的赋值/分配异常不保证事务性。`debug.traceback` 可缺失，非字符串错误对象
 也有兜底消息。函数和路径用原始 table key 查找，不触发 `__index`。
@@ -120,10 +132,35 @@ const char* name = bLua::get_type_name<B>(L); // 借用到状态关闭/名字变
 
 ### 重载与属性范围
 
-`reg_global_overload` 仅按参数个数分发；重复 arity 在替换全局函数前报错。
-同参数个数按类型选重载尚未实现，可使用不同 Lua 名；选择 C++ 重载函数时可显式
-`static_cast`。`reg_property` 生成 `get_name`/`set_name` 方法，不是 Lua 字段访问器；
-const 数据成员只生成 getter，const getter 方法可配 setter。
+`reg_global_overload` 与 `reg_class_overload` 都只按参数个数分发（类方法计入 `self`），
+重复 arity 在替换绑定前报错。同参数个数按类型选重载尚未实现，可使用不同 Lua 名；
+选择 C++ 重载函数时可显式 `static_cast`。
+`reg_property` 仍生成 `get_name`/`set_name` 方法，并通过 `__index` / `__newindex`
+安装字段访问器；const 数据成员只生成 getter，const getter 方法可配 setter。
+`reg_constructor` 仍可注册可选的命名全局函数，同时把类型名变成可调用的类表（`A(1)`）。
+同一 arity 的额外命名构造函数会复用已有的 `__call` 槽位。
+
+注册到 Lua 的 C++ 函数可以返回 `std::tuple` 或 `std::pair`，对应多个 Lua 返回值。
+
+### 继承、值对象与智能指针
+
+在两个类都注册之后、**推送对象之前**调用 `reg_base<Derived, Base>(L)`，以便写入身份缓存别名。
+`Derived*`（以及 Derived userdata）可用于期望 `Base*` 的地方。不做隐式向下转换：独立的
+`Base*` 不能当作 `Derived*`。`reg_base` 要求唯一、可明确 `static_cast` 的公有基类；不支持
+虚基类和有歧义的多重继承。同地址的无关类型仍会拒绝。当 `static_cast` 需要调整地址时，
+可以为不同子对象地址建立缓存别名。
+
+可拷贝构造的已注册类可按值推送和读出：推送时拷贝为 Lua 拥有的新对象，读出时再拷贝。
+`const T*` 始终是非拥有借用，不能由 Lua 拥有。`std::unique_ptr<T>` 必须移入 Lua
+（`push(L, std::move(p))` 或由注册函数返回）；随后由 Lua 拥有，不能再取回 `unique_ptr`
+（那相当于从 Lua 偷走对象）。`std::shared_ptr<T>` 会把控制块拷进包装；只有精确类型、
+且由 `shared_ptr` 推入的 userdata 才能再取出 `shared_ptr<T>`，不能从 raw/unique 包装或
+派生类的 `shared_ptr` 恢复。不要在同一地址上混用 unique/原始 owning 包装与 `shared_ptr`。
+与其它 owning 包装一样，不要让多个 Lua 状态同时拥有同一块分配。
+
+序列容器下标使用 `lua_Integer`（Lua 5.3+ 走 `lua_rawgeti` / `lua_rawseti`；在 5.1/5.2 上，
+当下标无法装入 `int` 时回退到 `lua_pushinteger` + `lua_rawget` / `lua_rawset`）。
+`lua_createtable` 的容量提示会截断到 `int`，因为这是 Lua API 的限制。
 
 ### 2. 容器转换
 ```cpp

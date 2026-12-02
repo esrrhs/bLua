@@ -234,9 +234,202 @@ void test_containers_overloads() {
     CHECK(lua_gettop(L)==0);
 }
 }
+
+struct Base {
+    int b = 1;
+    virtual ~Base() = default;
+    int get_b() const { return b; }
+};
+struct Derived : Base {
+    int d = 2;
+    int get_d() const { return d; }
+};
+struct ValueObj {
+    int x = 0;
+    int get() const { return x; }
+};
+int take_derived(Derived *d) { return d->d; }
+struct Methods {
+    int v = 0;
+    Methods() = default;
+    explicit Methods(int x) : v(x) {}
+    int add() const { return v; }
+    int add(int x) const { return v + x; }
+    std::tuple<int, std::string> pair() const { return {v, "ok"}; }
+};
+int need_int(int x) { return x + 1; }
+int read_const(const Obj *p) { return p ? p->value : -1; }
+const Obj *as_const(Obj *p) { return p; }
+int use_shared(std::shared_ptr<Obj> p) { return p ? p->value : -1; }
+std::shared_ptr<Obj> ident_shared(std::shared_ptr<Obj> p) { return p; }
+int takes_obj(Obj *p) { return p->value; }
+std::tuple<int, std::string> make_pair() { return {4, "hi"}; }
+void test_dx() {
+    Lua s; auto L = s.L;
+    const int before = Obj::destroyed;
+    bLua::reg_class<Obj>(L, "Obj");
+    bLua::reg_class<Other>(L, "Other");
+    bLua::reg_class_func(L, "get", &Obj::get);
+    bLua::reg_class_func(L, "set", &Obj::set);
+    bLua::reg_property(L, "value", &Obj::value);
+    bLua::reg_global_func(L, "need_int", need_int);
+    bLua::reg_global_func(L, "read_const", read_const);
+    bLua::reg_global_func(L, "as_const", as_const);
+    bLua::reg_global_func(L, "use_shared", use_shared);
+    bLua::reg_global_func(L, "ident_shared", ident_shared);
+    bLua::reg_global_func(L, "takes_obj", takes_obj);
+    bLua::reg_global_func(L, "make_pair", make_pair);
+
+    script(L, R"(
+        function good() return 12, 'hello' end
+        function wrong() return 12, {} end
+        path={inner={good=good}}
+    )");
+    int number = 0; std::string text;
+    auto err = bLua::call_lua_global_func(L, "missing_fn", std::tie(number));
+    CHECK(err && err->find("no function 'missing_fn'") != std::string::npos);
+    err = bLua::call_lua_table_func(L, {"missing_tbl"}, "good", std::tie(number));
+    CHECK(err && err->find("no table 'missing_tbl'") != std::string::npos);
+    err = bLua::call_lua_table_func(L, {"path", "inner"}, "nope", std::tie(number));
+    CHECK(err && err->find("no function 'path.inner.nope'") != std::string::npos);
+    number = -1; text = "old";
+    err = bLua::call_lua_global_func(L, "wrong", std::tie(number, text));
+    CHECK(err && err->find("return 2") != std::string::npos);
+    CHECK(number == -1 && text == "old");
+    script(L, R"(
+        local ok, err = pcall(function() need_int('x') end)
+        assert(not ok and err:find('argument 1') and err:find('number expected'))
+    )");
+    auto p = new Obj;
+    p->value = 8;
+    bLua::push(L, p);
+    lua_setglobal(L, "o");
+    script(L, R"(
+        local ok, err = pcall(function() o:set('x') end)
+        assert(not ok and err:find('argument 2') and err:find('number expected'))
+        assert(read_const(o) == 8)
+        assert(as_const(o) == o)
+        assert(o.value == 8)
+        o.value = 9
+        assert(o:get() == 9 and o:get_value() == 9)
+    )");
+
+    {
+        auto unique = std::make_unique<Obj>();
+        unique->value = 21;
+        bLua::push(L, std::move(unique));
+        CHECK(!unique);
+        lua_setglobal(L, "owned");
+        script(L, "assert(takes_obj(owned)==21); owned=nil; collectgarbage('collect'); collectgarbage('collect')");
+        CHECK(Obj::destroyed == before + 1);
+    }
+    {
+        auto shared = std::make_shared<Obj>();
+        shared->value = 22;
+        std::weak_ptr<Obj> weak = shared;
+        bLua::push(L, shared);
+        shared.reset();
+        CHECK(!weak.expired());
+        lua_setglobal(L, "shared");
+        script(L, "assert(use_shared(shared)==22); shared=ident_shared(shared); shared=nil; collectgarbage('collect'); collectgarbage('collect')");
+        CHECK(weak.expired());
+        CHECK(Obj::destroyed == before + 2);
+    }
+    {
+        ValueObj src{15};
+        bLua::reg_class<ValueObj>(L, "ValueObj");
+        bLua::reg_class_func(L, "get", &ValueObj::get);
+        bLua::push(L, src); // copy, Lua-owned
+        lua_setglobal(L, "vo");
+        src.x = 99;
+        script(L, "assert(vo:get()==15); vo=nil; collectgarbage('collect'); collectgarbage('collect')");
+    }
+
+    bLua::reg_class<Base>(L, "Base");
+    bLua::reg_class<Derived>(L, "Derived");
+    bLua::reg_base<Derived, Base>(L);
+    bLua::reg_base<Derived, Base>(L); // idempotent
+    bLua::reg_class_func(L, "get_b", &Base::get_b);
+    bLua::reg_class_func(L, "get_d", &Derived::get_d);
+    auto *derived = new Derived;
+    derived->b = 10; derived->d = 20;
+    bLua::push(L, derived);
+    lua_setglobal(L, "derived");
+    script(L, "assert(derived:get_d()==20 and derived:get_b()==10)");
+    bLua::push(L, static_cast<Base *>(derived));
+    lua_getglobal(L, "derived");
+    CHECK(lua_rawequal(L, -1, -2));
+    lua_pop(L, 2);
+    rejected(L, [&] { bLua::push(L, reinterpret_cast<Other *>(derived)); }, "different type");
+    auto *base_only = new Base;
+    bLua::push(L, base_only);
+    lua_setglobal(L, "base");
+    bLua::reg_global_func(L, "take_derived", take_derived);
+    script(L, "assert(base:get_b()==1); assert(not pcall(function() return base:get_d() end))");
+    script(L, "assert(take_derived(derived)==20)");
+    script(L, "assert(not pcall(function() return take_derived(base) end))");
+
+    bLua::reg_class<Methods>(L, "Methods");
+    bLua::reg_constructor<Methods>(L);
+    bLua::reg_constructor<Methods, int>(L);
+    bLua::reg_class_overload(L, "add",
+        static_cast<int (Methods::*)() const>(&Methods::add),
+        static_cast<int (Methods::*)(int) const>(&Methods::add));
+    bLua::reg_class_func(L, "pair", &Methods::pair);
+    bLua::reg_property(L, "v", &Methods::v);
+    script(L, R"(
+        local c = Methods()
+        assert(c.v == 0)
+        c.v = 4
+        assert(c.v == 4 and c:get_v() == 4)
+        local c2 = Methods(3)
+        assert(c2:add() == 3 and c2:add(5) == 8)
+        local x, y = c2:pair()
+        assert(x == 3 and y == 'ok')
+        local a, b = make_pair()
+        assert(a == 4 and b == 'hi')
+        local ok, err = pcall(function() c2.missing = 1 end)
+        assert(not ok and err:find('no writable property'))
+        ok, err = pcall(function() c2:add(1,2) end)
+        assert(not ok and err:find('no overload matches argument count'))
+    )");
+
+    if (sizeof(lua_Integer) > sizeof(int)) {
+        lua_newtable(L);
+        const lua_Integer big = static_cast<lua_Integer>(std::numeric_limits<int>::max()) + 1;
+        lua_pushinteger(L, 99);
+        bLua::internal::rawseti_idx(L, -2, big);
+        bLua::internal::rawgeti_idx(L, -1, big);
+        CHECK(lua_tointeger(L, -1) == 99);
+        lua_pop(L, 2);
+        std::map<lua_Integer, int> wide{{big, 42}, {1, 7}};
+        bLua::push_map(L, wide);
+        auto back = bLua::to_map<lua_Integer, int>(L, -1);
+        CHECK(back.at(big) == 42 && back.at(1) == 7);
+        lua_pop(L, 1);
+    }
+    script(L, "derived=nil; base=nil; o=nil; collectgarbage('collect'); collectgarbage('collect')");
+}
+
+void step(const char *name) {
+    std::fprintf(stderr, "[regression] %s\n", name);
+    std::fflush(stderr);
+}
 int main() {
     try {
-        test_states(false); test_states(true); test_ownership(); test_errors(); test_containers_overloads();
-        std::puts("All lifetime/error/container regressions passed"); return 0;
-    } catch (const std::exception &e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }
+        step("states"); test_states(false); test_states(true);
+        step("ownership"); test_ownership();
+        step("errors"); test_errors();
+        step("containers"); test_containers_overloads();
+        step("dx"); test_dx();
+        step("done");
+        std::puts("All lifetime/error/container regressions passed");
+        std::fflush(stdout); std::fflush(stderr);
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr,"%s\n",e.what()); std::fflush(stderr); return 1;
+    } catch (...) {
+        std::fprintf(stderr,"unknown exception in regressions\n"); std::fflush(stderr); return 1;
+    }
 }
+

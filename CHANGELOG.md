@@ -7,11 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Prepared for a possible **v1.1.0** cut. Tagging and a GitHub Release are **not** created by this
+change and still need explicit approval.
+
+### Added
+- Richer errors: missing Lua functions/tables include the path or name (`no function 'foo'`,
+  `no table 'bar' in path '...'`); conversion failures include a position prefix
+  (`argument 2:`, `return 1:`, `element 3:`).
+- Value objects and smart pointers: copy-constructible registered classes can be pushed/read by
+  value (Lua owns the copy); `const T*` is a non-owning borrow; `std::unique_ptr<T>` can be moved
+  into Lua but not recovered; `std::shared_ptr<T>` shares the control block and can be recovered
+  only from exact-type shared-backed userdata.
+- Inheritance: `reg_base<Derived, Base>` lets a derived pointer be used where a base is expected,
+  without weakening unrelated same-address type checks or adding implicit downcasts. Base methods
+  and properties are looked up on derived objects after `reg_base`.
+- Lua-side DX: `reg_class_overload` (arity-only, including `self`); `__call` constructors on the
+  registered type name (`A(1)`); field properties via `__index` / `__newindex` in addition to
+  `get_` / `set_` methods; C++ `std::tuple` / `std::pair` multi-return.
+- Sequence container indices use `lua_Integer` (`lua_rawgeti` / `lua_rawseti` on Lua 5.3+; a
+  pushinteger + rawget/rawset fallback on 5.1/5.2 when the index does not fit `int`).
+  `lua_createtable` hints are clamped to `int`.
+
+### Changed
+- CMake `project(bLua VERSION 1.1.0)`; `find_package(bLua 1.0)` still matches under
+  `SameMajorVersion`.
+- README / README_CN: Lua 5.1, 5.2, and LuaJIT are listed as Supported (CI), matching already-green
+  remote jobs; document the new APIs and lifetime rules.
+
+### Fixed
+- Conversion-error context is stored in the Lua registry rather than `thread_local`, so LuaJIT
+  (shared library) still reports native `std::exception` messages through `call_lua_*` instead of
+  "unknown C++ exception".
+- Callbacks no longer `lua_call` from inside the C++ exception boundary; Lua errors are caught
+  with `lua_pcall` and rethrown as C++ so MSVC does not abort with `0xC0000409` when `luaL_error`
+  would otherwise longjmp through a `try` block.
+- `pcall_checked` no longer compares against `LUA_OK`, which is absent in Lua 5.1; it treats a
+  non-zero `lua_pcall` result as failure, matching the other protected-call sites.
+
 ### CI follow-up
 - Permit LuaJIT's foreign unwinder through callback boundaries while still translating typed
   native C++ exceptions, including non-`std::exception` throws; do not mark the boundary noexcept.
-- Windows CI builds pinned official Lua 5.4.7 sources with MSVC instead of downloading an
-  unbounded latest vcpkg port from lua.org; all regression/relocation tests remain enabled.
+- Linux LuaJIT CI builds a pinned LuaJIT 2.1 shared library from source instead of
+  `apt-get install libluajit-5.1-dev`, after Ubuntu universe mirrors returned 503s.
+  Official Lua 5.x jobs retry `apt-get` on the same class of transient fetch errors.
+- Windows CI builds pinned official Lua 5.4.7 sources (lua/lua commit used by `test/lua-runtime`)
+  with MSVC, not a vcpkg Lua port or an unbounded lua.org download; all regression/relocation
+  tests remain enabled.
 
 ### Safety / contract changes after PR #2
 - Class registration data and copied type names are now state-local. `set_type_name<T>` /
@@ -43,7 +84,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Container helpers: `std::vector` / `std::map` ↔ Lua table via `push_vector` / `to_vector` / `push_map` / `to_map` and matching `native_to_lua` / `lua_to_native` specializations for common element types.
 - API DX: `reg_constructor`, `reg_property` (data member or getter/setter), `reg_enum`, and `reg_global_overload` (dispatch by argument count).
 - Stronger tests: type errors, GC/ownership, custom deleter, nullptr string, multi-return edge cases, containers, ctor/property/enum/overload.
-- CI: Windows (vcpkg Lua) and Linux LuaJIT jobs; existing Linux (GCC/Clang × Lua 5.1–5.4) and macOS jobs retained.
+- CI: Windows (pinned official Lua 5.4.7 / MSVC via `test/lua-runtime`) and Linux LuaJIT jobs; existing Linux (GCC/Clang × Lua 5.1–5.4) and macOS jobs retained.
 - Docs: Lua version compatibility matrix in README / README_CN.
 
 ### Fixed
