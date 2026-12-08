@@ -32,6 +32,8 @@
 #include <utility>
 #include <vector>
 #include <map>
+#include <unordered_map>
+#include <array>
 #include <optional>
 #include <stdexcept>
 #include <memory>
@@ -44,6 +46,8 @@
 #include <new>
 #include <limits>
 #include <cmath>
+#include <sstream>
+#include <ostream>
 
 #if defined(__GNUG__) && !defined(_MSC_VER)
 #include <cxxabi.h>
@@ -217,7 +221,9 @@ namespace bLua {
         template<typename T> inline char setters_key;
         inline char parents_key;
         inline char cache_key;
+        inline char type_map_key;
         enum class hold : unsigned char { none, shared };
+        using cast_fn = void *(*)(void *);
 
         template<typename T> const std::string &fallback_name() {
             static const std::string name = [] {
@@ -232,30 +238,66 @@ namespace bLua {
             return name;
         }
         template<typename T> void delete_object(T *p) { delete p; }
-        template<typename T> struct class_state {
-            std::string name = fallback_name<T>();
+        struct class_state_hdr {
+            std::string name;
             ownership own = ownership::owning;
-            void (*deleter)(T *) = &delete_object<T>;
             bool registered = false;
             struct upcast {
-                const void *derived_table;
-                const void *derived_type;
-                void *(*cast)(void *);
+                const void *derived_table = nullptr;
+                const void *derived_type = nullptr;
+                std::vector<cast_fn> steps;
             };
             struct base_alias {
-                void *(*to_base)(void *);
+                const void *base_type = nullptr;
+                const void *base_table = nullptr;
+                std::vector<cast_fn> steps;
             };
-            std::vector<upcast> upcasts;
-            std::vector<base_alias> bases;
+            std::vector<upcast> upcasts;   // types that derive from this
+            std::vector<base_alias> bases; // bases of this (transitive)
         };
+        template<typename T> struct class_state : class_state_hdr {
+            class_state() { name = fallback_name<T>(); }
+            void (*deleter)(T *) = &delete_object<T>;
+        };
+        inline void *apply_cast(const std::vector<cast_fn> &steps, void *p) {
+            for (auto fn : steps) p = fn(p);
+            return p;
+        }
+        inline bool same_steps(const std::vector<cast_fn> &a, const std::vector<cast_fn> &b) {
+            return a == b;
+        }
         template<typename T> int free_state(lua_State *L) {
             // Private metatable, not exposed through any object.
             static_cast<class_state<T> *>(lua_touserdata(L, 1))->~class_state<T>();
             return 0;
         }
+        inline void ensure_type_map(lua_State *L) {
+            rawgetp(L, LUA_REGISTRYINDEX, &type_map_key);
+            if (lua_isnil(L, -1)) {
+                lua_pop(L, 1);
+                lua_newtable(L);
+                lua_pushvalue(L, -1);
+                rawsetp(L, LUA_REGISTRYINDEX, &type_map_key);
+            }
+        }
+        inline void publish_type(lua_State *L, const void *type, class_state_hdr *hdr) {
+            ensure_type_map(L);
+            lua_pushlightuserdata(L, const_cast<void *>(type));
+            lua_pushlightuserdata(L, hdr);
+            lua_rawset(L, -3);
+            lua_pop(L, 1);
+        }
+        inline class_state_hdr *find_type(lua_State *L, const void *type) {
+            stack_guard guard(L);
+            ensure_type_map(L);
+            lua_pushlightuserdata(L, const_cast<void *>(type));
+            lua_rawget(L, -2);
+            if (lua_type(L, -1) != LUA_TLIGHTUSERDATA) return nullptr;
+            return static_cast<class_state_hdr *>(lua_touserdata(L, -1));
+        }
         template<typename T> class_state<T> &state(lua_State *L) {
             stack_guard guard(L);
-            ensure_stack(L, 6);
+            ensure_stack(L, 8);
             rawgetp(L, LUA_REGISTRYINDEX, &meta_key<T>);
             if (lua_isnil(L, -1)) {
                 lua_pop(L, 1);
@@ -267,6 +309,7 @@ namespace bLua {
                 lua_setmetatable(L, -2);
                 lua_pushvalue(L, -1);
                 rawsetp(L, LUA_REGISTRYINDEX, &meta_key<T>);
+                publish_type(L, &type_key<T>, p);
             }
             return *static_cast<class_state<T> *>(lua_touserdata(L, -1));
         }
@@ -322,7 +365,7 @@ namespace bLua {
                 auto ud = static_cast<userdata_base *>(lua_touserdata(L, i));
                 if (!ud || ud->type != u.derived_type) return nullptr;
                 if (!ud->alive || !ud->ptr) fail(L, "object has been destroyed");
-                return static_cast<T *>(u.cast(ud->ptr));
+                return static_cast<T *>(apply_cast(u.steps, ud->ptr));
             }
             lua_pop(L, 1);
             return nullptr;
@@ -337,6 +380,58 @@ namespace bLua {
             if (!meta.registered) fail(L, "wrong userdata type (or class is not registered)");
             fail(L, std::string("expected ") + meta.name + " (or derived)");
         }
+        template<typename T, typename = void> struct has_eq_op : std::false_type {};
+        template<typename T> struct has_eq_op<T, std::void_t<decltype(
+            std::declval<const T &>() == std::declval<const T &>())>> : std::true_type {};
+        template<typename T, typename = void> struct has_lt_op : std::false_type {};
+        template<typename T> struct has_lt_op<T, std::void_t<decltype(
+            std::declval<const T &>() < std::declval<const T &>())>> : std::true_type {};
+        template<typename T, typename = void> struct has_ostream_op : std::false_type {};
+        template<typename T> struct has_ostream_op<T, std::void_t<decltype(
+            std::declval<std::ostream &>() << std::declval<const T &>())>> : std::true_type {};
+
+        template<typename T> int metamethod_eq(lua_State *L) {
+            auto *a = test_object<T>(L, 1);
+            auto *b = test_object<T>(L, 2);
+            if (!a || !b || !a->base.alive || !b->base.alive || !a->base.ptr || !b->base.ptr) {
+                lua_pushboolean(L, 0);
+                return 1;
+            }
+            lua_pushboolean(L, (*static_cast<T *>(a->base.ptr) == *static_cast<T *>(b->base.ptr)) ? 1 : 0);
+            return 1;
+        }
+        template<typename T> int metamethod_lt(lua_State *L) {
+            auto *a = test_object<T>(L, 1);
+            auto *b = test_object<T>(L, 2);
+            if (!a || !b || !a->base.alive || !b->base.alive || !a->base.ptr || !b->base.ptr)
+                fail(L, "cannot compare destroyed or mismatched userdata");
+            lua_pushboolean(L, (*static_cast<T *>(a->base.ptr) < *static_cast<T *>(b->base.ptr)) ? 1 : 0);
+            return 1;
+        }
+        template<typename T> int metamethod_tostring(lua_State *L) {
+            auto *p = check_t<T>(L, 1);
+            std::ostringstream os;
+            os << *p;
+            const auto s = os.str();
+            lua_pushlstring(L, s.data(), s.size());
+            return 1;
+        }
+        template<typename T> void install_ops(lua_State *L) {
+            // Metatable is on top of the stack.
+            if constexpr (has_eq_op<T>::value) {
+                lua_pushcfunction(L, boundary<metamethod_eq<T>>);
+                lua_setfield(L, -2, "__eq");
+            }
+            if constexpr (has_lt_op<T>::value) {
+                lua_pushcfunction(L, boundary<metamethod_lt<T>>);
+                lua_setfield(L, -2, "__lt");
+            }
+            if constexpr (has_ostream_op<T>::value) {
+                lua_pushcfunction(L, boundary<metamethod_tostring<T>>);
+                lua_setfield(L, -2, "__tostring");
+            }
+        }
+
         template<typename T> int free_class(lua_State *L) {
             auto ud = test_object<T>(L, 1);
             if (!ud) return 0;
@@ -352,7 +447,7 @@ namespace bLua {
             cache_idx = absindex(L, cache_idx);
             ud_idx = absindex(L, ud_idx);
             for (const auto &b : state<T>(L).bases) {
-                void *addr = b.to_base(static_cast<void *>(p));
+                void *addr = apply_cast(b.steps, static_cast<void *>(p));
                 lua_pushvalue(L, ud_idx);
                 rawsetp(L, cache_idx, addr);
             }
@@ -567,17 +662,25 @@ namespace bLua {
         template<typename T, typename A> struct is_std_vector<std::vector<T, A>> : std::true_type {};
         template<typename T> struct is_std_map : std::false_type {};
         template<typename K, typename V, typename C, typename A> struct is_std_map<std::map<K, V, C, A>> : std::true_type {};
+        template<typename T> struct is_std_unordered_map : std::false_type {};
+        template<typename K, typename V, typename H, typename E, typename A>
+        struct is_std_unordered_map<std::unordered_map<K, V, H, E, A>> : std::true_type {};
+        template<typename T> struct is_std_array : std::false_type {};
+        template<typename T, size_t N> struct is_std_array<std::array<T, N>> : std::true_type {};
         template<typename T> struct is_tuple_like : std::false_type {};
         template<typename... Ts> struct is_tuple_like<std::tuple<Ts...>> : std::true_type {};
         template<typename A, typename B> struct is_tuple_like<std::pair<A, B>> : std::true_type {};
         template<typename T> struct is_optional : std::false_type {};
         template<typename T> struct is_optional<std::optional<T>> : std::true_type {};
+        template<typename T, typename = void> struct has_call_op : std::false_type {};
+        template<typename T> struct has_call_op<T, std::void_t<decltype(&T::operator())>> : std::true_type {};
         template<typename T> constexpr bool is_user_class_v =
             std::is_class_v<T> && std::is_copy_constructible_v<T> &&
             !std::is_same_v<T, std::string> && !std::is_same_v<T, std::string_view> &&
             !is_unique_ptr<T>::value && !is_shared_ptr<T>::value &&
-            !is_std_vector<T>::value && !is_std_map<T>::value && !is_tuple_like<T>::value &&
-            !is_optional<T>::value;
+            !is_std_vector<T>::value && !is_std_map<T>::value && !is_std_unordered_map<T>::value &&
+            !is_std_array<T>::value && !is_tuple_like<T>::value && !is_optional<T>::value &&
+            !has_call_op<T>::value;
         template<typename T> struct converter<std::unique_ptr<T>> {
             static std::unique_ptr<T> get(lua_State *L, int) {
                 fail(L, "unique_ptr can only be moved into Lua, not recovered");
@@ -671,18 +774,115 @@ namespace bLua {
                 } catch (...) { lua_settop(L, top); throw; }
             }
         };
+        template<typename T> struct converter<std::optional<T>> {
+            static std::optional<T> get(lua_State *L, int i) {
+                if (lua_isnoneornil(L, i)) return std::nullopt;
+                return lua_to_native<T>(L, i);
+            }
+            static void push(lua_State *L, const std::optional<T> &v) {
+                if (!v) lua_pushnil(L);
+                else native_to_lua(L, *v);
+            }
+        };
+        template<typename K, typename V> struct converter<std::unordered_map<K, V>> {
+            static std::unordered_map<K, V> get(lua_State *L, int i) {
+                stack_guard guard(L); ensure_stack(L, 4); i = absindex(L, i);
+                if (!lua_istable(L, i)) fail(L, "table expected for unordered_map");
+                std::unordered_map<K, V> result;
+                lua_pushnil(L);
+                while (lua_next(L, i)) {
+                    lua_pushvalue(L, -2);
+                    K key; V value;
+                    { conv_scope scope(L, "map key", 0); key = lua_to_native<K>(L, -1); }
+                    lua_pop(L, 1);
+                    { conv_scope scope(L, "map value", 0); value = lua_to_native<V>(L, -1); }
+                    if (!result.emplace(std::move(key), std::move(value)).second) fail(L, "duplicate converted map key");
+                    lua_pop(L, 1);
+                }
+                return result;
+            }
+            static void push(lua_State *L, const std::unordered_map<K, V> &m) {
+                const int top = lua_gettop(L);
+                ensure_stack(L, 4);
+                try {
+                    lua_createtable(L, 0, table_hint(m.size()));
+                    for (const auto &kv : m) {
+                        native_to_lua(L, kv.first);
+                        if (lua_isnil(L, -1)) fail(L, "nil map key");
+                        if (lua_type(L, -1) == LUA_TNUMBER && std::isnan(lua_tonumber(L, -1))) fail(L, "NaN map key");
+                        native_to_lua(L, kv.second); lua_rawset(L, -3);
+                    }
+                } catch (...) { lua_settop(L, top); throw; }
+            }
+        };
+        template<typename T, size_t N> struct converter<std::array<T, N>> {
+            static std::array<T, N> get(lua_State *L, int i) {
+                stack_guard guard(L); ensure_stack(L, 4); i = absindex(L, i);
+                if (!lua_istable(L, i)) fail(L, "table expected for array");
+                if (rawlen(L, i) != N) fail(L, "array size mismatch");
+                std::array<T, N> result{};
+                for (size_t k = 0; k < N; ++k) {
+                    const lua_Integer idx = static_cast<lua_Integer>(k + 1);
+                    conv_scope scope(L, "element", idx > 0 && idx <= std::numeric_limits<int>::max()
+                                             ? static_cast<int>(idx) : 0);
+                    rawgeti_idx(L, i, idx);
+                    result[k] = lua_to_native<T>(L, -1); lua_pop(L, 1);
+                }
+                return result;
+            }
+            static void push(lua_State *L, const std::array<T, N> &v) {
+                const int top = lua_gettop(L);
+                ensure_stack(L, 4);
+                try {
+                    lua_createtable(L, table_hint(N), 0);
+                    for (size_t k = 0; k < N; ++k) {
+                        if constexpr (std::is_same_v<T, bool>) native_to_lua(L, static_cast<bool>(v[k]));
+                        else native_to_lua(L, v[k]);
+                        rawseti_idx(L, -2, static_cast<lua_Integer>(k + 1));
+                    }
+                } catch (...) { lua_settop(L, top); throw; }
+            }
+        };
 
-        template<typename F> struct function_traits;
+        template<typename... A> struct arg_pack {
+            static constexpr bool has_non_const_lref =
+                ((std::is_lvalue_reference_v<A> && !std::is_const_v<std::remove_reference_t<A>>) || ...);
+        };
+        template<> struct arg_pack<> { static constexpr bool has_non_const_lref = false; };
+
+        template<typename F, typename Enable = void> struct function_traits;
         template<typename R, typename... A> struct function_traits<R (*)(A...)> {
             using result = R; using args = std::tuple<std::decay_t<A>...>;
+            using raw_args = arg_pack<A...>;
             static constexpr int offset = 1;
+            static constexpr bool is_member = false;
         };
         template<typename T, typename R, typename... A> struct function_traits<R (T::*)(A...)> {
             using result = R; using args = std::tuple<std::decay_t<A>...>; using object = T;
+            using raw_args = arg_pack<A...>;
             static constexpr int offset = 2;
+            static constexpr bool is_member = true;
         };
         template<typename T, typename R, typename... A> struct function_traits<R (T::*)(A...) const>
             : function_traits<R (T::*)(A...)> {};
+        // Lambdas / functors / std::function: treat operator() as a free callable (no Lua self).
+        template<typename F>
+        struct function_traits<F, std::enable_if_t<std::is_class_v<std::decay_t<F>> && has_call_op<std::decay_t<F>>::value>> {
+        private:
+            using call_ptr = decltype(&std::decay_t<F>::operator());
+            using underlying = function_traits<call_ptr>;
+        public:
+            using result = typename underlying::result;
+            using args = typename underlying::args;
+            using raw_args = typename underlying::raw_args;
+            static constexpr int offset = 1;
+            static constexpr bool is_member = false;
+        };
+        template<typename Traits> inline void reject_non_const_refs() {
+            static_assert(!Traits::raw_args::has_non_const_lref,
+                "bLua rejects non-const lvalue reference parameters (they would silently bind to a temporary copy). "
+                "Pass by value, const reference, or pointer to a registered object instead.");
+        }
         template<typename Tuple, size_t... I> Tuple read_args([[maybe_unused]] lua_State *L, [[maybe_unused]] int offset, std::index_sequence<I...>) {
             return Tuple{[&] {
                 conv_scope scope(L, "argument", offset + static_cast<int>(I));
@@ -702,19 +902,32 @@ namespace bLua {
         }
         template<typename F> int call_function(lua_State *L) {
             using traits = function_traits<F>; using args_type = typename traits::args;
-            auto func = *static_cast<F *>(lua_touserdata(L, lua_upvalueindex(1)));
+            reject_non_const_refs<traits>();
+            auto &func = *static_cast<F *>(lua_touserdata(L, lua_upvalueindex(1)));
             auto args = read_args<args_type>(L, traits::offset, std::make_index_sequence<std::tuple_size_v<args_type>>{});
             auto invoke = [&](auto &...a) -> decltype(auto) {
-                if constexpr (std::is_member_function_pointer_v<F>) return std::invoke(func, check_t<typename traits::object>(L, 1), a...);
-                else return func(a...);
+                if constexpr (traits::is_member) return std::invoke(func, check_t<typename traits::object>(L, 1), a...);
+                else return std::invoke(func, a...);
             };
             if constexpr (std::is_void_v<typename traits::result>) { std::apply(invoke, args); return 0; }
             else { return push_result(L, std::apply(invoke, args)); }
         }
+        template<typename F> int destroy_function(lua_State *L) {
+            static_cast<F *>(lua_touserdata(L, 1))->~F();
+            return 0;
+        }
         template<typename F> void push_function(lua_State *L, F func) {
-            if (func == nullptr) fail(L, "null native function");
-            ensure_stack(L, 2);
-            auto mem = static_cast<F *>(lua_newuserdata(L, sizeof(F))); new (mem) F(func);
+            using traits = function_traits<F>;
+            reject_non_const_refs<traits>();
+            if constexpr (std::is_pointer_v<F>) {
+                if (func == nullptr) fail(L, "null native function");
+            }
+            ensure_stack(L, 3);
+            auto mem = static_cast<F *>(lua_newuserdata(L, sizeof(F))); new (mem) F(std::move(func));
+            lua_newtable(L);
+            lua_pushcfunction(L, destroy_function<F>);
+            lua_setfield(L, -2, "__gc");
+            lua_setmetatable(L, -2);
             lua_pushcclosure(L, boundary<call_function<F>>, 1);
         }
         template<typename T, typename... A> int construct(lua_State *L) {
@@ -744,6 +957,21 @@ namespace bLua {
             // Lua 5.1 has no LUA_OK; success is 0 on every supported version.
             if (lua_pcall(L, nargs, nresults, 0)) raise_lua_error(L);
         }
+        // Drop a leading self when a static/free function is invoked with colon syntax.
+        template<typename T, typename F> int call_static_on_class(lua_State *L) {
+            if (lua_gettop(L) >= 1) {
+                if (test_object<T>(L, 1) || try_upcast_ptr<T>(L, 1)) lua_remove(L, 1);
+            }
+            lua_pushvalue(L, lua_upvalueindex(1));
+            lua_insert(L, 1);
+            const int nargs = lua_gettop(L) - 1;
+            pcall_checked(L, nargs, LUA_MULTRET);
+            return lua_gettop(L);
+        }
+        template<typename T, typename F> void push_static_class_function(lua_State *L, F func) {
+            push_function(L, std::move(func));
+            lua_pushcclosure(L, boundary<call_static_on_class<T, F>>, 1);
+        }
         inline bool index_method(lua_State *L, int table) {
             lua_pushvalue(L, 2);
             lua_rawget(L, table);
@@ -759,24 +987,44 @@ namespace bLua {
             pcall_checked(L, 1, 1);
             return true;
         }
+        // Walk direct parents only; each parent metatable recursively owns its ancestors.
+        // That keeps method lookup independent of reg_base registration order.
+        inline bool lookup_parents_index(lua_State *L, int mt_idx) {
+            mt_idx = absindex(L, mt_idx);
+            const int top0 = lua_gettop(L);
+            rawgetp(L, mt_idx, &parents_key);
+            if (!lua_istable(L, -1)) { lua_settop(L, top0); return false; }
+            const int parents = lua_gettop(L);
+            const size_t n = rawlen(L, parents);
+            for (size_t i = 1; i + 2 <= n; i += 3) {
+                rawgeti_idx(L, parents, static_cast<lua_Integer>(i));
+                const int base_mt = lua_gettop(L);
+                if (index_method(L, base_mt)) {
+                    lua_replace(L, parents);
+                    lua_settop(L, parents);
+                    return true;
+                }
+                rawgeti_idx(L, parents, static_cast<lua_Integer>(i + 1));
+                if (index_getter(L, lua_gettop(L))) {
+                    lua_replace(L, parents);
+                    lua_settop(L, parents);
+                    return true;
+                }
+                lua_pop(L, 1);
+                if (lookup_parents_index(L, base_mt)) {
+                    lua_replace(L, parents);
+                    lua_settop(L, parents);
+                    return true;
+                }
+                lua_pop(L, 1);
+            }
+            lua_settop(L, top0);
+            return false;
+        }
         inline int class_index(lua_State *L) {
             if (index_method(L, lua_upvalueindex(1))) return 1;
             if (index_getter(L, lua_upvalueindex(2))) return 1;
-            rawgetp(L, lua_upvalueindex(1), &parents_key);
-            if (lua_istable(L, -1)) {
-                const size_t n = rawlen(L, -1);
-                for (size_t i = 1; i + 2 <= n; i += 3) {
-                    rawgeti_idx(L, -1, static_cast<lua_Integer>(i));
-                    const bool have = index_method(L, lua_gettop(L));
-                    lua_remove(L, have ? -2 : -1);
-                    if (have) { lua_remove(L, -2); return 1; }
-                    rawgeti_idx(L, -1, static_cast<lua_Integer>(i + 1));
-                    const bool got = index_getter(L, lua_gettop(L));
-                    lua_remove(L, got ? -2 : -1);
-                    if (got) { lua_remove(L, -2); return 1; }
-                }
-            }
-            lua_pop(L, 1);
+            if (lookup_parents_index(L, lua_upvalueindex(1))) return 1;
             lua_pushnil(L);
             return 1;
         }
@@ -789,19 +1037,28 @@ namespace bLua {
             pcall_checked(L, 2, 0);
             return true;
         }
-        inline int class_newindex(lua_State *L) {
-            if (newindex_setter(L, lua_upvalueindex(1))) return 0;
-            rawgetp(L, lua_upvalueindex(2), &parents_key);
-            if (lua_istable(L, -1)) {
-                const size_t n = rawlen(L, -1);
-                for (size_t i = 3; i <= n; i += 3) {
-                    rawgeti_idx(L, -1, static_cast<lua_Integer>(i));
-                    const bool got = newindex_setter(L, lua_gettop(L));
-                    lua_pop(L, 1);
-                    if (got) { lua_pop(L, 1); return 0; }
-                }
+        inline bool lookup_parents_newindex(lua_State *L, int mt_idx) {
+            mt_idx = absindex(L, mt_idx);
+            rawgetp(L, mt_idx, &parents_key);
+            if (!lua_istable(L, -1)) { lua_pop(L, 1); return false; }
+            const int parents = lua_gettop(L);
+            const size_t n = rawlen(L, parents);
+            for (size_t i = 1; i + 2 <= n; i += 3) {
+                rawgeti_idx(L, parents, static_cast<lua_Integer>(i)); // base mt
+                const int base_mt = lua_gettop(L);
+                rawgeti_idx(L, parents, static_cast<lua_Integer>(i + 2)); // setters
+                const bool got = newindex_setter(L, lua_gettop(L));
+                lua_pop(L, 1); // setters table or residue
+                if (got) { lua_settop(L, parents - 1); return true; }
+                if (lookup_parents_newindex(L, base_mt)) { lua_settop(L, parents - 1); return true; }
+                lua_pop(L, 1); // base mt
             }
             lua_pop(L, 1);
+            return false;
+        }
+        inline int class_newindex(lua_State *L) {
+            if (newindex_setter(L, lua_upvalueindex(1))) return 0;
+            if (lookup_parents_newindex(L, lua_upvalueindex(2))) return 0;
             const char *key = lua_type(L, 2) == LUA_TSTRING ? lua_tostring(L, 2) : "?";
             fail(L, std::string("no writable property '") + (key ? key : "?") + "'");
         }
@@ -922,6 +1179,7 @@ namespace bLua {
         lua_pushvalue(L, -2);
         lua_pushcclosure(L, internal::boundary<internal::class_newindex>, 2);
         lua_setfield(L, -2, "__newindex");
+        internal::install_ops<T>(L);
         lua_pushvalue(L, -1); internal::rawsetp(L, LUA_REGISTRYINDEX, &internal::table_key<T>);
         lua_pushstring(L, wanted.c_str()); lua_pushvalue(L, -2); lua_rawset(L, LUA_REGISTRYINDEX);
         meta.name = std::move(wanted); meta.own = own; meta.deleter = del; meta.registered = true;
@@ -949,11 +1207,63 @@ namespace bLua {
             return static_cast<Base *>(static_cast<Derived *>(p));
         };
         auto &base = internal::state<Base>(L);
-        for (const auto &u : base.upcasts) {
-            if (u.derived_table == &internal::table_key<Derived>) return;
+        auto &derived = internal::state<Derived>(L);
+        auto already_upcast = [&](const internal::class_state_hdr &hdr, const void *dtype) {
+            for (const auto &u : hdr.upcasts) if (u.derived_type == dtype) return true;
+            return false;
+        };
+        auto already_base = [&](const internal::class_state_hdr &hdr, const void *btype) {
+            for (const auto &b : hdr.bases) if (b.base_type == btype) return true;
+            return false;
+        };
+        auto add_upcast = [&](internal::class_state_hdr &hdr, const void *dtable, const void *dtype,
+                              std::vector<internal::cast_fn> steps) {
+            if (already_upcast(hdr, dtype)) return;
+            hdr.upcasts.push_back({dtable, dtype, std::move(steps)});
+        };
+        auto add_base_alias = [&](internal::class_state_hdr &hdr, const void *btype, const void *btable,
+                                  std::vector<internal::cast_fn> steps) {
+            if (already_base(hdr, btype)) return;
+            hdr.bases.push_back({btype, btable, std::move(steps)});
+        };
+
+        if (!already_upcast(base, &internal::type_key<Derived>)) {
+            add_upcast(base, &internal::table_key<Derived>, &internal::type_key<Derived>, {to_base});
+            add_base_alias(derived, &internal::type_key<Base>, &internal::table_key<Base>, {to_base});
+
+            // Derived also reaches every ancestor already known on Base.
+            for (const auto &blink : base.bases) {
+                std::vector<internal::cast_fn> steps{to_base};
+                steps.insert(steps.end(), blink.steps.begin(), blink.steps.end());
+                add_base_alias(derived, blink.base_type, blink.base_table, steps);
+                if (auto *ancestor = internal::find_type(L, blink.base_type)) {
+                    add_upcast(*ancestor, &internal::table_key<Derived>, &internal::type_key<Derived>, steps);
+                }
+            }
+
+            // Types already registered as deriving from Derived also gain Base (+ Base's ancestors).
+            // Copy the child list first: add_upcast may reallocate derived.upcasts.
+            auto children = derived.upcasts;
+            for (const auto &child : children) {
+                std::vector<internal::cast_fn> to_base_steps = child.steps;
+                to_base_steps.push_back(to_base);
+                add_upcast(base, child.derived_table, child.derived_type, to_base_steps);
+                if (auto *child_hdr = internal::find_type(L, child.derived_type)) {
+                    add_base_alias(*child_hdr, &internal::type_key<Base>, &internal::table_key<Base>, to_base_steps);
+                    for (const auto &blink : base.bases) {
+                        std::vector<internal::cast_fn> steps = child.steps;
+                        steps.push_back(to_base);
+                        steps.insert(steps.end(), blink.steps.begin(), blink.steps.end());
+                        add_base_alias(*child_hdr, blink.base_type, blink.base_table, steps);
+                        if (auto *ancestor = internal::find_type(L, blink.base_type)) {
+                            add_upcast(*ancestor, child.derived_table, child.derived_type, steps);
+                        }
+                    }
+                }
+            }
         }
-        base.upcasts.push_back({&internal::table_key<Derived>, &internal::type_key<Derived>, to_base});
-        internal::state<Derived>(L).bases.push_back({to_base});
+
+        // Parents table stores direct bases only; class_index walks them recursively.
         internal::stack_guard guard(L);
         internal::push_metatable<Derived>(L);
         internal::rawgetp(L, -1, &internal::parents_key);
@@ -963,7 +1273,7 @@ namespace bLua {
             lua_pushvalue(L, -1);
             internal::rawsetp(L, -3, &internal::parents_key);
         }
-        auto already = [&]() {
+        auto already_parent = [&]() {
             const size_t n = internal::rawlen(L, -1);
             for (size_t i = 1; i <= n; i += 3) {
                 internal::rawgeti_idx(L, -1, static_cast<lua_Integer>(i));
@@ -974,33 +1284,17 @@ namespace bLua {
             }
             return false;
         };
-        if (!already()) {
-            auto append = [&]() {
-                const int parents = lua_gettop(L);
-                auto push_entry = [&](auto /*tag*/, auto table, auto getters, auto setters) {
-                    (void)table;
-                    internal::rawgetp(L, LUA_REGISTRYINDEX, table);
-                    lua_rawseti(L, parents, static_cast<int>(internal::rawlen(L, parents) + 1));
-                    internal::rawgetp(L, LUA_REGISTRYINDEX, getters);
-                    lua_rawseti(L, parents, static_cast<int>(internal::rawlen(L, parents) + 1));
-                    internal::rawgetp(L, LUA_REGISTRYINDEX, setters);
-                    lua_rawseti(L, parents, static_cast<int>(internal::rawlen(L, parents) + 1));
-                };
-                push_entry(0, &internal::table_key<Base>, &internal::getters_key<Base>, &internal::setters_key<Base>);
-                internal::rawgetp(L, LUA_REGISTRYINDEX, &internal::table_key<Base>);
-                internal::rawgetp(L, -1, &internal::parents_key);
-                if (lua_istable(L, -1)) {
-                    const size_t n = internal::rawlen(L, -1);
-                    for (size_t i = 1; i <= n; ++i) {
-                        internal::rawgeti_idx(L, -1, static_cast<lua_Integer>(i));
-                        lua_rawseti(L, parents, static_cast<int>(internal::rawlen(L, parents) + 1));
-                    }
-                }
-                lua_pop(L, 2);
-            };
-            append();
+        if (!already_parent()) {
+            const int parents = lua_gettop(L);
+            internal::rawgetp(L, LUA_REGISTRYINDEX, &internal::table_key<Base>);
+            lua_rawseti(L, parents, static_cast<int>(internal::rawlen(L, parents) + 1));
+            internal::rawgetp(L, LUA_REGISTRYINDEX, &internal::getters_key<Base>);
+            lua_rawseti(L, parents, static_cast<int>(internal::rawlen(L, parents) + 1));
+            internal::rawgetp(L, LUA_REGISTRYINDEX, &internal::setters_key<Base>);
+            lua_rawseti(L, parents, static_cast<int>(internal::rawlen(L, parents) + 1));
         }
     }
+
     template<typename T> void push(lua_State *L, const T &v) { internal::native_to_lua(L, v); }
     template<typename T> void push(lua_State *L, T *v, ownership own) { internal::push_ptr(L, v, own); }
     template<typename T> void push(lua_State *L, std::unique_ptr<T> v) { internal::push_unique(L, std::move(v)); }
@@ -1009,6 +1303,14 @@ namespace bLua {
     template<typename T> std::vector<T> to_vector(lua_State *L, int i) { return internal::lua_to_native<std::vector<T>>(L, i); }
     template<typename K, typename V> void push_map(lua_State *L, const std::map<K, V> &m) { push(L, m); }
     template<typename K, typename V> std::map<K, V> to_map(lua_State *L, int i) { return internal::lua_to_native<std::map<K, V>>(L, i); }
+    template<typename K, typename V> void push_unordered_map(lua_State *L, const std::unordered_map<K, V> &m) { push(L, m); }
+    template<typename K, typename V> std::unordered_map<K, V> to_unordered_map(lua_State *L, int i) {
+        return internal::lua_to_native<std::unordered_map<K, V>>(L, i);
+    }
+    template<typename T, size_t N> void push_array(lua_State *L, const std::array<T, N> &a) { push(L, a); }
+    template<typename T, size_t N> std::array<T, N> to_array(lua_State *L, int i) {
+        return internal::lua_to_native<std::array<T, N>>(L, i);
+    }
     template<typename F> void reg_global_func(lua_State *L, const char *name, F func) {
         internal::push_function(L, func); lua_setglobal(L, name);
     }
@@ -1026,10 +1328,21 @@ namespace bLua {
         add(f); (add(fs), ...);
         lua_pushcclosure(L, internal::boundary<internal::dispatch>, 1); lua_setglobal(L, name);
     }
-    template<typename F> void reg_class_func(lua_State *L, const char *name, F func) {
+    // Member function: class type is deduced from the pointer-to-member.
+    template<typename F, std::enable_if_t<std::is_member_function_pointer_v<F>, int> = 0>
+    void reg_class_func(lua_State *L, const char *name, F func) {
         using T = typename internal::function_traits<F>::object;
         internal::stack_guard guard(L); internal::push_metatable<T>(L);
         internal::push_function(L, func); lua_setfield(L, -2, name);
+    }
+    // Static / free function (or lambda / std::function) installed on class T's method table.
+    // Colon calls (obj:name(...)) drop the leading self; dot calls pass arguments as-is.
+    // If the callable itself wants a T*/T argument, pass it explicitly.
+    template<typename T, typename F, std::enable_if_t<!std::is_member_function_pointer_v<F>, int> = 0>
+    void reg_class_func(lua_State *L, const char *name, F func) {
+        if (!internal::state<T>(L).registered) internal::fail(L, "class is not registered");
+        internal::stack_guard guard(L); internal::push_metatable<T>(L);
+        internal::push_static_class_function<T>(L, std::move(func)); lua_setfield(L, -2, name);
     }
     template<typename F, typename... Fs> void reg_class_overload(lua_State *L, const char *name, F f, Fs...fs) {
         using T = typename internal::function_traits<F>::object;

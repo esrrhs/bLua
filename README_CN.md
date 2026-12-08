@@ -17,13 +17,13 @@ C++ 与 Lua 的胶水层（Header-only），`b` 代表 bridge。基于现代 C++
 * **现代 C++17**：充分利用折叠表达式与模板元编程，实现紧凑的绑定。
 * **Header-only**：单个头文件 `bLua.h`，无须编译库文件，直接包含即用。
 * **支持 const / 非 const 成员函数**：类成员函数及常成员函数均可便捷绑定。
-* **支持 std::string_view / std::string / 常见基本类型**，以及 `std::vector` / `std::map` ↔ Lua table 转换。
+* **支持 std::string_view / std::string / 常见基本类型**，以及 `std::vector` / `std::map` / `std::unordered_map` / `std::array` / `std::optional` ↔ Lua table/nil 转换。
 * **无侵入**：C++ 类无需继承任何基类或添加宏。
 * **可配置所有权**：owning / non-owning / 自定义 deleter，避免非 Lua 拥有的指针被 `__gc` 误删。
 * **稳定类型名**：可为类指定 metatable 名（GCC/Clang 上回退到 demangle 后的 typeid）。
 * **API 体验**：`__call` 构造、字段属性、枚举、按参数个数分发的全局/类方法重载，以及 C++ `std::tuple` / `std::pair` 多返回值。
 * **值对象与智能指针**：按值拷贝入库、`const T*` 借用、`std::unique_ptr` 移动移交、`std::shared_ptr` 共享所有权。
-* **继承**：`reg_base<Derived, Base>`，派生类指针可用于期望基类的地方。
+* **继承**：`reg_base<Derived, Base>`，向上转换可传递，方法查找不依赖注册顺序；派生类指针可用于期望基类的地方。
 * **现代 CMake**：支持 `find_package(bLua)`、`FetchContent` 以及 CTest 单元测试。
 
 ## Lua 版本兼容矩阵
@@ -135,6 +135,13 @@ const char* name = bLua::get_type_name<B>(L); // 借用到状态关闭/名字变
 `reg_global_overload` 与 `reg_class_overload` 都只按参数个数分发（类方法计入 `self`），
 重复 arity 在替换绑定前报错。同参数个数按类型选重载尚未实现，可使用不同 Lua 名；
 选择 C++ 重载函数时可显式 `static_cast`。
+
+非 const 左值引用参数（`T&`）会在**编译期拒绝**，因为参数转换会衰变成临时副本，修改不会写回。
+请改用按值、`const T&`，或指向已注册对象的指针。可用 `reg_global_func` / `reg_class_func<T>` 注册带捕获的
+lambda 与 `std::function`。静态成员使用 `reg_class_func<T>(L, name, &T::static_fn)`；冒号调用会丢掉 `self`。
+
+若类型支持 `==`、`<` 或 `operator<<`，`reg_class` 会自动安装 `__eq` / `__lt` / `__tostring`。
+算术类元方法不会自动安装。
 `reg_property` 仍生成 `get_name`/`set_name` 方法，并通过 `__index` / `__newindex`
 安装字段访问器；const 数据成员只生成 getter，const getter 方法可配 setter。
 `reg_constructor` 仍可注册可选的命名全局函数，同时把类型名变成可调用的类表（`A(1)`）。
@@ -145,10 +152,11 @@ const char* name = bLua::get_type_name<B>(L); // 借用到状态关闭/名字变
 ### 继承、值对象与智能指针
 
 在两个类都注册之后、**推送对象之前**调用 `reg_base<Derived, Base>(L)`，以便写入身份缓存别名。
-`Derived*`（以及 Derived userdata）可用于期望 `Base*` 的地方。不做隐式向下转换：独立的
-`Base*` 不能当作 `Derived*`。`reg_base` 要求唯一、可明确 `static_cast` 的公有基类；不支持
-虚基类和有歧义的多重继承。同地址的无关类型仍会拒绝。当 `static_cast` 需要调整地址时，
-可以为不同子对象地址建立缓存别名。
+向上转换可**传递**：对 `A ← B ← C`，只需 `reg_base<B,A>` 与 `reg_base<C,B>`（顺序任意），即可把 `C*`
+当作 `A*` 使用，并在 `C` 对象上解析 `A` 的方法/属性（包括在派生 `reg_base` 之后才注册到祖先上的方法）。
+不做隐式向下转换：独立的 `Base*` 不能当作 `Derived*`。`reg_base` 要求唯一、可明确 `static_cast`
+的公有基类；不支持虚基类和有歧义的多重继承。同地址的无关类型仍会拒绝。当 `static_cast` 需要
+调整地址时，可以为不同子对象地址建立缓存别名。
 
 可拷贝构造的已注册类可按值推送和读出：推送时拷贝为 Lua 拥有的新对象，读出时再拷贝。
 `const T*` 始终是非拥有借用，不能由 Lua 拥有。`std::unique_ptr<T>` 必须移入 Lua
@@ -169,11 +177,20 @@ bLua::push_vector(L, v);
 
 std::map<std::string, int> m = bLua::to_map<std::string, int>(L, index);
 bLua::push_map(L, m);
+
+std::unordered_map<std::string, int> um = bLua::to_unordered_map<std::string, int>(L, index);
+bLua::push_unordered_map(L, um);
+
+std::array<int, 3> a = bLua::to_array<int, 3>(L, index); // 长度必须恰好为 3
+bLua::push_array(L, a);
+
+std::optional<int> o;  // nil ↔ nullopt
+bLua::push(L, std::optional<int>{7});
 ```
-支持嵌套 vector/map 与已支持的基本/指针类型。vector 读取从 1 开始的序列
-（`rawlen`），不承诺带洞/混合键 table 的密集数组语义。map 保留 `lua_next` 原始 key；
-数字键使用 `map<int,V>`，`map<string,V>` 拒绝数字/混合键而不自动字符串化。
-失败时恢复栈；空 table 转换为空容器。
+支持嵌套 vector/map 与已支持的基本/指针/optional 类型。vector 与 array 读取从 1 开始的序列
+（`rawlen`）；array 要求长度精确匹配，不承诺带洞/混合键 table 的密集数组语义。map /
+unordered_map 保留 `lua_next` 原始 key；数字键使用 `map<int,V>`，`map<string,V>` 拒绝数字/混合键
+而不自动字符串化。失败时恢复栈；空 table 转换为空容器。
 
 ### 3. C++ 调用 Lua
 #### 调用全局函数

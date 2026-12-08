@@ -2,6 +2,12 @@
 #include "check.h"
 #include <cstring>
 #include <limits>
+#include <ostream>
+#include <sstream>
+#include <functional>
+#include <unordered_map>
+#include <array>
+#include <optional>
 
 namespace {
 struct Lua {
@@ -411,6 +417,183 @@ void test_dx() {
     script(L, "derived=nil; base=nil; o=nil; collectgarbage('collect'); collectgarbage('collect')");
 }
 
+
+struct Grand {
+    int g = 1;
+    int get_g() const { return g; }
+    virtual ~Grand() = default;
+};
+struct Mid : Grand {
+    int m = 2;
+    int get_m() const { return m; }
+};
+struct Leaf : Mid {
+    int l = 3;
+    int get_l() const { return l; }
+};
+int take_grand(Grand *p) { return p ? p->get_g() : -1; }
+int take_mid(Mid *p) { return p ? p->get_m() : -1; }
+
+struct EqObj {
+    int x = 0;
+    bool operator==(const EqObj &o) const { return x == o.x; }
+    bool operator<(const EqObj &o) const { return x < o.x; }
+};
+std::ostream &operator<<(std::ostream &os, const EqObj &o) { return os << "EqObj(" << o.x << ")"; }
+
+struct Statics {
+    static int twice(int x) { return x * 2; }
+    int value = 0;
+};
+
+std::optional<int> opt_id(std::optional<int> v) { return v; }
+std::optional<std::string> opt_str(std::optional<std::string> v) { return v; }
+
+void test_iteration_followups() {
+    // 1) Multi-level inheritance, both reg_base orders.
+    {
+        Lua s; auto L = s.L;
+        bLua::reg_class<Grand>(L, "Grand");
+        bLua::reg_class<Mid>(L, "Mid");
+        bLua::reg_class<Leaf>(L, "Leaf");
+        bLua::reg_base<Mid, Grand>(L);
+        bLua::reg_base<Leaf, Mid>(L);
+        bLua::reg_class_func(L, "get_g", &Grand::get_g);
+        bLua::reg_class_func(L, "get_m", &Mid::get_m);
+        bLua::reg_class_func(L, "get_l", &Leaf::get_l);
+        bLua::reg_global_func(L, "take_grand", take_grand);
+        bLua::reg_global_func(L, "take_mid", take_mid);
+        auto *leaf = new Leaf;
+        leaf->g = 11; leaf->m = 22; leaf->l = 33;
+        bLua::push(L, leaf);
+        lua_setglobal(L, "leaf");
+        script(L, R"(
+            assert(leaf:get_l()==33)
+            assert(leaf:get_m()==22)
+            assert(leaf:get_g()==11)
+            assert(take_mid(leaf)==22)
+            assert(take_grand(leaf)==11)
+        )");
+        bLua::push(L, static_cast<Grand *>(leaf));
+        lua_getglobal(L, "leaf");
+        CHECK(lua_rawequal(L, -1, -2));
+        lua_pop(L, 2);
+        script(L, "leaf=nil; collectgarbage('collect'); collectgarbage('collect')");
+    }
+    {
+        Lua s; auto L = s.L;
+        bLua::reg_class<Grand>(L, "Grand");
+        bLua::reg_class<Mid>(L, "Mid");
+        bLua::reg_class<Leaf>(L, "Leaf");
+        // Reverse order: derived link before ancestor link.
+        bLua::reg_base<Leaf, Mid>(L);
+        bLua::reg_base<Mid, Grand>(L);
+        bLua::reg_class_func(L, "get_g", &Grand::get_g);
+        bLua::reg_class_func(L, "get_m", &Mid::get_m);
+        bLua::reg_class_func(L, "get_l", &Leaf::get_l);
+        bLua::reg_global_func(L, "take_grand", take_grand);
+        auto *leaf = new Leaf;
+        leaf->g = 7; leaf->m = 8; leaf->l = 9;
+        bLua::push(L, leaf);
+        lua_setglobal(L, "leaf");
+        script(L, R"(
+            assert(type(leaf.get_g)=='function')
+            assert(leaf:get_g()==7)
+            assert(leaf:get_m()==8)
+            assert(take_grand(leaf)==7)
+        )");
+        // Methods registered on an ancestor after reg_base remain visible.
+        bLua::reg_property(L, "g", &Grand::g);
+        script(L, "assert(leaf.g==7); leaf.g=70; assert(leaf:get_g()==70)");
+        script(L, "leaf=nil; collectgarbage('collect'); collectgarbage('collect')");
+    }
+
+    // 2) Non-const reference parameters are rejected at compile time.
+    // (Runtime stand-in: const reference still works.)
+    {
+        Lua s; auto L = s.L;
+        bLua::reg_global_func(L, "len", +[](const std::string &s) { return static_cast<int>(s.size()); });
+        script(L, "assert(len('abcd')==4)");
+    }
+
+    // 3) Lambdas and std::function
+    {
+        Lua s; auto L = s.L;
+        int capture = 5;
+        bLua::reg_global_func(L, "add_cap", [capture](int x) { return x + capture; });
+        std::function<int(int,int)> sum = [](int a, int b) { return a + b; };
+        bLua::reg_global_func(L, "sum", sum);
+        script(L, "assert(add_cap(3)==8 and sum(2,9)==11)");
+    }
+
+    // 4) optional
+    {
+        Lua s; auto L = s.L;
+        bLua::reg_global_func(L, "opt_id", opt_id);
+        bLua::reg_global_func(L, "opt_str", opt_str);
+        script(L, R"(
+            assert(opt_id(nil)==nil)
+            assert(opt_id(4)==4)
+            assert(opt_str(nil)==nil)
+            assert(opt_str('z')=='z')
+        )");
+        std::optional<int> out;
+        auto err = bLua::call_lua_global_func(L, "opt_id", std::tie(out), std::optional<int>{});
+        CHECK(!err && !out);
+        err = bLua::call_lua_global_func(L, "opt_id", std::tie(out), std::optional<int>{42});
+        CHECK(!err && out && *out == 42);
+    }
+
+    // 5) unordered_map + array
+    {
+        Lua s; auto L = s.L;
+        std::unordered_map<std::string, int> um{{"a", 1}, {"b", 2}};
+        bLua::push(L, um);
+        auto back = bLua::to_unordered_map<std::string, int>(L, -1);
+        CHECK(back.at("a") == 1 && back.at("b") == 2);
+        lua_pop(L, 1);
+        std::array<int, 3> arr{4, 5, 6};
+        bLua::push(L, arr);
+        auto arr_back = bLua::to_array<int, 3>(L, -1);
+        CHECK(arr_back[0] == 4 && arr_back[2] == 6);
+        lua_pop(L, 1);
+        script(L, "function echo(x) return x end");
+        std::array<int, 2> round{};
+        auto err = bLua::call_lua_global_func(L, "echo", std::tie(round), std::array<int, 2>{9, 8});
+        CHECK(!err && round[0] == 9 && round[1] == 8);
+        lua_newtable(L);
+        lua_pushinteger(L, 1); lua_rawseti(L, -2, 1);
+        rejected(L, [&] { (void)bLua::to_array<int, 2>(L, -1); }, "array size mismatch");
+        lua_pop(L, 1);
+    }
+
+    // 6) Static member registration + __eq / __tostring / __lt
+    {
+        Lua s; auto L = s.L;
+        bLua::reg_class<Statics>(L, "Statics");
+        bLua::reg_class_func<Statics>(L, "twice", &Statics::twice);
+        bLua::reg_property(L, "value", &Statics::value);
+        bLua::reg_constructor<Statics>(L);
+        script(L, "local s=Statics(); assert(s:twice(21)==42)");
+
+        bLua::reg_class<EqObj>(L, "EqObj");
+        bLua::reg_property(L, "x", &EqObj::x);
+        auto *a = new EqObj{3};
+        auto *b = new EqObj{3};
+        auto *c = new EqObj{4};
+        bLua::push(L, a); lua_setglobal(L, "a");
+        bLua::push(L, b); lua_setglobal(L, "b");
+        bLua::push(L, c); lua_setglobal(L, "c");
+        script(L, R"(
+            assert(a == b)
+            assert(a ~= c)
+            assert(a < c)
+            assert(tostring(a) == 'EqObj(3)')
+        )");
+        script(L, "a=nil; b=nil; c=nil; collectgarbage('collect'); collectgarbage('collect')");
+    }
+}
+
 void step(const char *name) {
     std::fprintf(stderr, "[regression] %s\n", name);
     std::fflush(stderr);
@@ -422,6 +605,7 @@ int main() {
         step("errors"); test_errors();
         step("containers"); test_containers_overloads();
         step("dx"); test_dx();
+        step("followups"); test_iteration_followups();
         step("done");
         std::puts("All lifetime/error/container regressions passed");
         std::fflush(stdout); std::fflush(stderr);
