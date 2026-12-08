@@ -17,13 +17,13 @@ A header-only C++ and Lua glue/bridge library (`b` stands for bridge). Built on 
 * **Modern C++17**: Leverages fold expressions and template metaprogramming for compact bindings.
 * **Header-only**: Single header file `bLua.h` with no extra libraries to build—just drop it into your project and use.
 * **Member Function Support**: Easily binds regular functions, member functions, and `const` member functions.
-* **Rich Type Support**: Built-in support for `std::string_view`, `std::string`, primitive types, custom user classes, plus `std::vector` / `std::map` ↔ Lua table helpers.
+* **Rich Type Support**: Built-in support for `std::string_view`, `std::string`, primitive types, custom user classes, plus `std::vector` / `std::map` / `std::unordered_map` / `std::array` / `std::optional` helpers.
 * **Non-intrusive**: No need to inherit from any base class or decorate classes with intrusive macros.
 * **Configurable ownership**: Owning / non-owning / custom deleter so Lua `__gc` does not free C++-owned pointers.
 * **Stable type names**: User-provided metatable names (demangled `typeid` fallback on GCC/Clang).
-* **API DX**: `__call` constructors, field properties, enums, arity-based free-function and class-method overloads, and C++ `std::tuple` / `std::pair` multi-return.
+* **API DX**: `__call` constructors, field properties, enums, arity-based overloads, lambdas/`std::function`, class statics, auto `__eq`/`__lt`/`__tostring`, and C++ `std::tuple` / `std::pair` multi-return.
 * **Value objects and smart pointers**: Copy-in class values, `const T*` borrows, move-only `std::unique_ptr`, and `std::shared_ptr` sharing.
-* **Inheritance**: `reg_base<Derived, Base>` so a derived pointer can be used where a base is expected.
+* **Inheritance**: transitive `reg_base<Derived, Base>` (order-independent method lookup) so a derived pointer can be used where a base is expected.
 * **Modern CMake**: First-class support for `find_package(bLua)`, `FetchContent`, and CTest unit testing.
 
 ## Lua version matrix
@@ -147,6 +147,16 @@ longjmp over C++ temporaries during allocations; treat it as fatal rather than r
 include `self`) and reject duplicate arities before replacing the binding. Same-arity, type-based
 overload resolution is not implemented; use distinct Lua names or an explicit `static_cast` when
 selecting a C++ overloaded function.
+
+Non-const lvalue reference parameters (`T&`) are **rejected at compile time** because argument
+conversion decays to a temporary copy and mutations would be lost. Prefer by-value, `const T&`,
+or a pointer to a registered object. Capturing lambdas and `std::function` can be registered with
+`reg_global_func` / `reg_class_func<T>`. Static member functions use `reg_class_func<T>(L, name,
+&T::static_fn)`; colon calls drop the leading `self`.
+
+When a registered class is equality-comparable, less-than comparable, or streamable with
+`operator<<`, `reg_class` installs `__eq`, `__lt`, and/or `__tostring` automatically. Arithmetic
+metamethods are not auto-installed.
 `reg_property` still creates `get_name`/`set_name` methods and also installs Lua field accessors
 through `__index` / `__newindex`. Const data members are getter-only; const getter functions can
 be paired with a setter. `reg_constructor` still registers an optional named global and also
@@ -158,11 +168,13 @@ Registered C++ functions may return `std::tuple` or `std::pair` to produce multi
 ### Inheritance, values, and smart pointers
 
 Call `reg_base<Derived, Base>(L)` after both classes are registered and **before** objects are
-pushed, so identity-cache aliases can be recorded. `Derived*` (and Derived userdata) may be passed
-where `Base*` is expected. There is no implicit downcast: a standalone `Base*` is rejected as
-`Derived*`. `reg_base` requires a unique, unambiguously `static_cast`-able public base; virtual
-bases and ambiguous multiple inheritance are not supported. Unrelated types at the same address
-are still rejected. Multiple distinct subobject addresses can be aliased when `static_cast`
+pushed, so identity-cache aliases can be recorded. Upcasts are **transitive**: for `A ← B ← C`,
+`reg_base<B,A>` and `reg_base<C,B>` (in either order) are enough for `C*` to be used as `A*` and
+for `A`'s methods/properties to resolve on `C` objects, including methods registered on an
+ancestor after the derived `reg_base`. There is no implicit downcast: a standalone `Base*` is
+rejected as `Derived*`. `reg_base` requires a unique, unambiguously `static_cast`-able public base;
+virtual bases and ambiguous multiple inheritance are not supported. Unrelated types at the same
+address are still rejected. Multiple distinct subobject addresses can be aliased when `static_cast`
 adjusts the pointer.
 
 Copy-constructible registered classes can be pushed and read by value: the push copies into a new
@@ -186,12 +198,22 @@ bLua::push_vector(L, v);
 
 std::map<std::string, int> m = bLua::to_map<std::string, int>(L, index);
 bLua::push_map(L, m);
+
+std::unordered_map<std::string, int> um = bLua::to_unordered_map<std::string, int>(L, index);
+bLua::push_unordered_map(L, um);
+
+std::array<int, 3> a = bLua::to_array<int, 3>(L, index); // length must be exactly 3
+bLua::push_array(L, a);
+
+std::optional<int> o;           // nil ↔ nullopt, number ↔ value
+bLua::push(L, std::optional<int>{7});
 ```
-Conversions support nested vectors/maps and the supported scalar/pointer types. Vectors read
-Lua's 1-based sequence (`rawlen`); holes and non-sequence fields are not a dense-array contract.
-Maps preserve `lua_next`'s key. Key types are strict: numeric keys work with `map<int, V>`;
-`map<string, V>` rejects numeric/mixed keys rather than stringifying them. Failures restore the
-stack. Empty tables convert to empty containers.
+Conversions support nested vectors/maps and the supported scalar/pointer/optional types. Vectors
+and arrays read Lua's 1-based sequence (`rawlen`); arrays require an exact length match. Holes and
+non-sequence fields are not a dense-array contract. Maps / unordered_maps preserve `lua_next`'s
+key. Key types are strict: numeric keys work with `map<int, V>`; `map<string, V>` rejects
+numeric/mixed keys rather than stringifying them. Failures restore the stack. Empty tables convert
+to empty containers.
 
 ### 3. C++ Calling Lua
 #### Call Global Function

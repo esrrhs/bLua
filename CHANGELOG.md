@@ -11,6 +11,16 @@ Prepared for a possible **v1.1.0** cut. Tagging and a GitHub Release are **not**
 change and still need explicit approval.
 
 ### Added
+- Transitive inheritance: `reg_base` records ancestor upcasts and keeps method/property lookup
+  independent of registration order (including methods registered on an ancestor after linking).
+  Multi-level chains such as `A ← B ← C` work without an explicit `reg_base<C, A>`.
+- Callable registration: capturing lambdas and `std::function` can be registered as globals or
+  as class statics via `reg_class_func<T>(...)`.
+- `std::optional<T>` conversions (`nil` ↔ `nullopt`, value ↔ `T`) for arguments and returns.
+- `std::unordered_map` and fixed-size `std::array` ↔ Lua table conversions (array length must match).
+- Class static methods: `reg_class_func<T>(L, name, &T::static_fn)`; colon calls drop `self`.
+- Automatic `__eq` / `__lt` / `__tostring` when the C++ type supports `==`, `<`, or `operator<<`.
+  Arithmetic metamethods are not installed (left out to keep operator binding explicit and small).
 - Richer errors: missing Lua functions/tables include the path or name (`no function 'foo'`,
   `no table 'bar' in path '...'`); conversion failures include a position prefix
   (`argument 2:`, `return 1:`, `element 3:`).
@@ -35,6 +45,8 @@ change and still need explicit approval.
   remote jobs; document the new APIs and lifetime rules.
 
 ### Fixed
+- Non-const lvalue reference parameters are rejected at compile time instead of silently mutating
+  a decayed temporary copy. Const references and values remain supported.
 - Conversion-error context is stored in the Lua registry rather than `thread_local`, so LuaJIT
   (shared library) still reports native `std::exception` messages through `call_lua_*` instead of
   "unknown C++ exception".
